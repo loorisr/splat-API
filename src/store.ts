@@ -1,69 +1,129 @@
 import { defineStore } from 'pinia';
-// import { useLocalStorage } from '@vueuse/core';
+import { markRaw, watch } from 'vue';
 import { randanimalSync } from 'randanimal';
 import L from 'leaflet';
 import GeoRasterLayer from 'georaster-layer-for-leaflet';
 import parseGeoraster from 'georaster';
 import 'leaflet-easyprint';
-import { type Site, type SplatParams } from './types.ts';
+import { COLORMAPS, type Site, type SimulationState, type SplatParams } from './types.ts';
 import { cloneObject } from './utils.ts';
 import { redPinMarker } from './layers.ts';
 
-const API_COLORMAPS = new Set(['heat', 'jet', 'turbo', 'viridis', 'magma', 'plasma', 'inferno', 'hot', 'parula', 'gray', 'hsv', 'cubehelix', 'cividis', 'github']);
+const API_COLORMAPS = new Set(COLORMAPS.map((c) => c.value));
 const RASTER_LAYER_RESOLUTION = 128;
+const POLL_INTERVAL_MS = 1000;
+const MAX_POLL_DURATION_MS = 30 * 60 * 1000;
+const PARAMS_STORAGE_KEY = 'splatParams';
 const appUrl = (path: string) => new URL(path.replace(/^\/+/, ''), document.baseURI).toString();
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function defaultParams(): SplatParams {
+  return {
+    transmitter: {
+      name: randanimalSync(),
+      tx_lat: 45.5,
+      tx_lon: 6.0,
+      tx_power: 0.1,
+      tx_freq: 145.5,
+      tx_height: 2.0,
+      tx_gain: 2.0
+    },
+    receiver: {
+      rx_sensitivity: -130.0,
+      rx_height: 1.0,
+      rx_gain: 2.0,
+      rx_loss: 2.0
+    },
+    environment: {
+      radio_climate: 'continental_temperate',
+      polarization: 'vertical',
+      clutter_height: 1.0,
+      ground_dielectric: 15.0,
+      ground_conductivity: 0.005
+    },
+    simulation: {
+      situation_fraction: 95.0,
+      time_fraction: 95.0,
+      simulation_extent: 30.0,
+      high_resolution: false,
+      fast_delta_h_every_n_points: 50,
+      delta_h_points: 0
+    },
+    display: {
+      color_scale: 'plasma',
+      overlay_transparency: 50
+    },
+  };
+}
+
+// Defaults overridden by the parameters saved in localStorage, section by
+// section, ignoring keys that no longer exist.
+function loadParams(): SplatParams {
+  const params = defaultParams();
+  try {
+    const saved = JSON.parse(localStorage.getItem(PARAMS_STORAGE_KEY) ?? '{}');
+    for (const section of Object.keys(params) as (keyof SplatParams)[]) {
+      const target = params[section] as Record<string, unknown>;
+      for (const [key, value] of Object.entries(saved?.[section] ?? {})) {
+        if (key in target && typeof value === typeof target[key]) {
+          target[key] = value;
+        }
+      }
+    }
+  } catch {
+    // Corrupt storage: keep the defaults.
+  }
+  return params;
+}
+
+// Turns an API error body ({"error": "..."}) into a readable message.
+async function responseError(response: Response, prefix: string): Promise<Error> {
+  let detail = `HTTP ${response.status}`;
+  try {
+    const body = await response.json();
+    if (body?.error) detail = body.error;
+  } catch {
+    // Not JSON: keep the status.
+  }
+  return new Error(`${prefix}: ${detail}`);
+}
 
 const useStore = defineStore('store', {
   state() {
     return {
       map: undefined as undefined | L.Map,
       currentMarker: undefined as undefined | L.Marker,
-      localSites: [] as Site[], //useLocalStorage('localSites', ),
-      simulationState: 'idle',
-      splatParams: <SplatParams>{
-        transmitter: {
-          name: randanimalSync(),
-          tx_lat: 45.5,
-          tx_lon: 6.0,
-          tx_power: 0.1,
-          tx_freq: 145.5,
-          tx_height: 2.0,
-          tx_gain: 2.0
-        },
-        receiver: {
-          rx_sensitivity: -130.0,
-          rx_height: 1.0,
-          rx_gain: 2.0,
-          rx_loss: 2.0
-        },
-        environment: {
-          radio_climate: 'continental_temperate',
-          polarization: 'vertical',
-          clutter_height: 1.0,
-          ground_dielectric: 15.0,
-          ground_conductivity: 0.005
-        },
-        simulation: {
-          situation_fraction: 95.0,
-          time_fraction: 95.0,
-          simulation_extent: 30.0,
-          high_resolution: false,
-          fast_delta_h_every_n_points: 50,
-          delta_h_points: 0
-        },
-        display: {
-          color_scale: 'plasma',
-          min_dbm: -130.0,
-          max_dbm: 0.0,
-          overlay_transparency: 50
-        },
-      }
+      localSites: [] as Site[],
+      simulationState: 'idle' as SimulationState,
+      progress: 0,
+      errorMessage: '',
+      splatParams: loadParams(),
     }
   },
   actions: {
     setTxCoords(lat: number, lon: number) {
       this.splatParams.transmitter.tx_lat = lat
       this.splatParams.transmitter.tx_lon = lon
+    },
+    // Moves the transmitter marker to the coordinates in the form.
+    updateMarker() {
+      if (!this.map) {
+        return;
+      }
+      // v-model gives '' while a number input is empty.
+      const { tx_lat: lat, tx_lon: lon } = this.splatParams.transmitter as { tx_lat: unknown; tx_lon: unknown };
+      const valid = typeof lat === 'number' && typeof lon === 'number' &&
+        Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
+      if (!valid) {
+        return;
+      }
+      if (this.currentMarker) {
+        this.currentMarker.setLatLng([lat, lon]);
+      } else {
+        this.currentMarker = markRaw(
+          L.marker([lat, lon], { icon: redPinMarker }).addTo(this.map as L.Map).bindPopup("Transmitter site")
+        );
+      }
     },
     removeSite(index: number) {
       if (!this.map) {
@@ -83,6 +143,18 @@ const useStore = defineStore('store', {
       site.visible = !site.visible;
       this.redrawSites();
     },
+    downloadSite(index: number) {
+      const site = this.localSites[index];
+      if (!site) {
+        return;
+      }
+      const url = URL.createObjectURL(site.geotiff);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${site.params.transmitter.name.replace(/[^\w.-]+/g, '_') || site.taskId}.tif`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+    },
     redrawSites() {
       if (!this.map) {
         return;
@@ -96,7 +168,7 @@ const useStore = defineStore('store', {
             Array.isArray(site.raster?.mins) &&
             site.raster.mins.length >= 4;
 
-          site.rasterLayer = new GeoRasterLayer({
+          site.rasterLayer = markRaw(new GeoRasterLayer({
             georaster: site.raster,
             opacity,
             resolution: RASTER_LAYER_RESOLUTION,
@@ -114,7 +186,7 @@ const useStore = defineStore('store', {
                   return `rgba(${r}, ${g}, ${b}, ${a / 255})`;
                 }) as any
               : undefined,
-          });
+          }));
         }
 
         const layer = site.rasterLayer as any;
@@ -134,12 +206,12 @@ const useStore = defineStore('store', {
         }
       });
     },
-    initMap() {     
-      this.map = L.map("map", {
-        // center: [51.102167, -114.098667],
+    initMap() {
+      // Leaflet objects are kept out of Vue's reactivity (no Proxy wrapping).
+      this.map = markRaw(L.map("map", {
         zoom: 10,
         zoomControl: false,
-      });
+      }));
       const position: [number, number] = [this.splatParams.transmitter.tx_lat, this.splatParams.transmitter.tx_lon];
       this.map.setView(position, 10);
 
@@ -163,7 +235,6 @@ const useStore = defineStore('store', {
 
       streetLayer.addTo(this.map as L.Map);
 
-      // Base Layers
       const baseLayers = {
         "OSM": streetLayer,
         "Carto Light": cartoLight,
@@ -171,7 +242,6 @@ const useStore = defineStore('store', {
         "Topo Map": topoLayer
       };
 
-      // EasyPrint control
       (L as any).easyPrint({
         title: "Save",
         position: "bottomleft",
@@ -187,127 +257,124 @@ const useStore = defineStore('store', {
       this.map.on("baselayerchange", () => {
         this.redrawSites(); // Re-apply the GeoRasterLayer on top
       });
-      this.currentMarker = L.marker(position, { icon: redPinMarker }).addTo(this.map as L.Map).bindPopup("Transmitter site"); // Variable to hold the current marker
+
+      this.updateMarker();
+      watch(
+        () => [this.splatParams.transmitter.tx_lat, this.splatParams.transmitter.tx_lon],
+        () => this.updateMarker(),
+      );
+      watch(
+        () => this.splatParams,
+        (params) => localStorage.setItem(PARAMS_STORAGE_KEY, JSON.stringify(params)),
+        { deep: true },
+      );
       this.redrawSites();
     },
     async runSimulation() {
-      console.log('Simulation running...')
+      if (this.simulationState === 'running') {
+        return;
+      }
+      this.simulationState = 'running';
+      this.progress = 0;
+      this.errorMessage = '';
       try {
         const txPowerWatts = Number(this.splatParams.transmitter.tx_power);
         if (!Number.isFinite(txPowerWatts) || txPowerWatts <= 0) {
-          this.simulationState = 'failed';
           throw new Error("Transmitter power must be greater than 0 W.");
         }
 
         const selectedColormap = this.splatParams.display.color_scale;
         const colormap = API_COLORMAPS.has(selectedColormap) ? selectedColormap : 'heat';
+        const params = cloneObject(this.splatParams) as SplatParams;
 
-        // Collect input values
         const payload = {
           // Transmitter parameters
-          lat: this.splatParams.transmitter.tx_lat,
-          lon: this.splatParams.transmitter.tx_lon,
-          tx_height: this.splatParams.transmitter.tx_height,
+          lat: params.transmitter.tx_lat,
+          lon: params.transmitter.tx_lon,
+          tx_height: params.transmitter.tx_height,
           tx_power: 10 * Math.log10(txPowerWatts) + 30,
-          tx_gain: this.splatParams.transmitter.tx_gain,
-          frequency_mhz: this.splatParams.transmitter.tx_freq,
+          tx_gain: params.transmitter.tx_gain,
+          frequency_mhz: params.transmitter.tx_freq,
 
           // Receiver parameters
-          rx_height: this.splatParams.receiver.rx_height,
-          rx_gain: this.splatParams.receiver.rx_gain,
-          signal_threshold: this.splatParams.receiver.rx_sensitivity,
-          system_loss: this.splatParams.receiver.rx_loss,
+          rx_height: params.receiver.rx_height,
+          rx_gain: params.receiver.rx_gain,
+          signal_threshold: params.receiver.rx_sensitivity,
+          system_loss: params.receiver.rx_loss,
 
           // Environment parameters
-          clutter_height: this.splatParams.environment.clutter_height,
-          ground_dielectric: this.splatParams.environment.ground_dielectric,
-          ground_conductivity: this.splatParams.environment.ground_conductivity,
-          radio_climate: this.splatParams.environment.radio_climate,
-          polarization: this.splatParams.environment.polarization,
+          clutter_height: params.environment.clutter_height,
+          ground_dielectric: params.environment.ground_dielectric,
+          ground_conductivity: params.environment.ground_conductivity,
+          radio_climate: params.environment.radio_climate,
+          polarization: params.environment.polarization,
 
           // Simulation parameters
-          radius: this.splatParams.simulation.simulation_extent * 1000,
-          situation_fraction: Math.max(1, this.splatParams.simulation.situation_fraction),
-          time_fraction: Math.max(1, this.splatParams.simulation.time_fraction),
-          high_resolution: this.splatParams.simulation.high_resolution,
-          fast_delta_h_every_n_points: this.splatParams.simulation.fast_delta_h_every_n_points,
-          delta_h_points: this.splatParams.simulation.delta_h_points,
+          radius: params.simulation.simulation_extent * 1000,
+          situation_fraction: params.simulation.situation_fraction,
+          time_fraction: params.simulation.time_fraction,
+          high_resolution: params.simulation.high_resolution,
+          fast_delta_h_every_n_points: params.simulation.fast_delta_h_every_n_points,
+          delta_h_points: params.simulation.delta_h_points,
 
           // Display parameters
           colormap,
-          min_dbm: this.splatParams.display.min_dbm,
-          max_dbm: this.splatParams.display.max_dbm,
         };
-    
-        console.log("Payload:", payload);
-        this.simulationState = 'running';
-    
-        // Send the request to the backend's /predict endpoint
+
         const predictResponse = await fetch(appUrl("predict"), {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
-    
         if (!predictResponse.ok) {
-          this.simulationState = 'failed';
-          const errorDetails = await predictResponse.text();
-          throw new Error(`Failed to start prediction: ${errorDetails}`);
+          throw await responseError(predictResponse, "Cannot start the simulation");
         }
-    
-        const predictData = await predictResponse.json();
-        const taskId = predictData.task_id;
-    
-        console.log(`Prediction started with task ID: ${taskId}`);
+        const { task_id: taskId } = await predictResponse.json();
 
-        // Poll for task status and result
-        const pollInterval = 1000; // 1 seconds
-        const pollStatus = async () => {
+        // Poll until the task finishes.
+        const deadline = Date.now() + MAX_POLL_DURATION_MS;
+        for (;;) {
+          if (Date.now() > deadline) {
+            throw new Error("The simulation is taking too long, giving up.");
+          }
+          await sleep(POLL_INTERVAL_MS);
           const statusResponse = await fetch(appUrl(`status/${taskId}`));
           if (!statusResponse.ok) {
-            throw new Error("Failed to fetch task status.");
+            throw await responseError(statusResponse, "Cannot get the simulation status");
           }
-    
           const statusData = await statusResponse.json();
-          console.log("Task status:", statusData);
-    
+          if (statusData.status === "failed") {
+            throw new Error(`Simulation failed: ${statusData.error || 'unknown error'}`);
+          }
+          this.progress = Number(statusData.progress) || 0;
           if (statusData.status === "completed") {
-            this.simulationState = 'completed';
-            console.log("Simulation completed! Adding result to the map...");
+            break;
+          }
+        }
 
-            // Fetch the GeoTIFF data
-            const resultResponse = await fetch(appUrl(`result/${taskId}`));
-            if (!resultResponse.ok) {
-              throw new Error("Failed to fetch simulation result.");
-            }
-            else
-            {
-              const arrayBuffer = await resultResponse.arrayBuffer();
-              const geoRaster = await parseGeoraster(arrayBuffer);
-              this.localSites.push({
-                params: cloneObject(this.splatParams),
-                taskId,
-                raster: geoRaster,
-                visible: true,
-                rasterLayer: undefined
-              });
-              this.currentMarker!.removeFrom(this.map as L.Map);
-              this.splatParams.transmitter.name = await randanimalSync();
-              this.redrawSites();
-            }
-          }
-          else if (statusData.status === "failed") {
-            this.simulationState = 'failed';
-          } else {
-            setTimeout(pollStatus, pollInterval); // Retry after interval
-          }
-        };
-    
-        pollStatus(); // Start polling
+        const resultResponse = await fetch(appUrl(`result/${taskId}`));
+        if (!resultResponse.ok) {
+          throw await responseError(resultResponse, "Cannot fetch the simulation result");
+        }
+        const arrayBuffer = await resultResponse.arrayBuffer();
+        // Copy before parsing: the parser may transfer the buffer to a worker.
+        const geotiff = new Blob([arrayBuffer], { type: 'image/tiff' });
+        const geoRaster = await parseGeoraster(arrayBuffer);
+        this.localSites.push({
+          params,
+          taskId,
+          raster: markRaw(geoRaster),
+          geotiff: markRaw(geotiff),
+          visible: true,
+          rasterLayer: undefined
+        });
+        this.splatParams.transmitter.name = randanimalSync();
+        this.redrawSites();
+        this.simulationState = 'completed';
       } catch (error) {
-        console.error("Error:", error);
+        console.error("Simulation error:", error);
+        this.errorMessage = error instanceof Error ? error.message : String(error);
+        this.simulationState = 'failed';
       }
     }
   }

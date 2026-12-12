@@ -6,95 +6,121 @@ import (
 	"time"
 )
 
-// taskTTL is how long task data remains in the in-memory store before cleanup.
-const taskTTL = 300 * time.Second
+// Task status values.
+const (
+	StatusProcessing = "processing"
+	StatusCompleted  = "completed"
+	StatusFailed     = "failed"
+)
 
-// TaskStore is a thread-safe in-memory key-value store with TTL-based expiration.
-//
-// Every entry is automatically removed after taskTTL (5 minutes). A background
-// goroutine sweeps expired entries every 60 seconds to keep memory usage bounded.
-type TaskStore struct {
-	mu    sync.RWMutex
-	store map[string]*storeEntry
+// Task is the state of one prediction job.
+type Task struct {
+	Status   string
+	Progress int
+	Error    string
+	Result   []byte
+	Updated  time.Time
 }
 
-type storeEntry struct {
-	value   interface{}
-	expires time.Time
+// TaskStore is a thread-safe in-memory task store.
+//
+// A task expires ttl after its last update, so a long-running task stays alive
+// as long as it reports progress. A background goroutine sweeps expired tasks.
+type TaskStore struct {
+	mu    sync.Mutex
+	ttl   time.Duration
+	tasks map[string]*Task
 }
 
 // NewTaskStore creates a TaskStore and starts the background cleanup goroutine.
-func NewTaskStore() *TaskStore {
-	ts := &TaskStore{
-		store: make(map[string]*storeEntry),
-	}
+func NewTaskStore(ttl time.Duration) *TaskStore {
+	ts := &TaskStore{ttl: ttl, tasks: make(map[string]*Task)}
 	go ts.cleanupLoop()
 	return ts
 }
 
-// Set stores a value under key with a fresh TTL.
-func (ts *TaskStore) Set(key string, value interface{}) {
+// Create registers a new task in the processing state.
+func (ts *TaskStore) Create(id string) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	ts.store[key] = &storeEntry{
-		value:   value,
-		expires: time.Now().Add(taskTTL),
-	}
+	ts.tasks[id] = &Task{Status: StatusProcessing, Updated: time.Now()}
 }
 
-// Get retrieves a value by key, returning nil if the key is absent or expired.
-// Expired entries are lazily deleted on access.
-func (ts *TaskStore) Get(key string) interface{} {
-	ts.mu.RLock()
-	entry, ok := ts.store[key]
-	ts.mu.RUnlock()
+// Update applies fn to the task and refreshes its TTL. It does nothing if the
+// task is gone.
+func (ts *TaskStore) Update(id string, fn func(*Task)) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	t, ok := ts.tasks[id]
 	if !ok {
-		return nil
+		return
 	}
-	if time.Now().After(entry.expires) {
-		ts.Delete(key)
-		return nil
-	}
-	return entry.value
+	fn(t)
+	t.Updated = time.Now()
 }
 
-// Delete removes a key from the store unconditionally.
-func (ts *TaskStore) Delete(key string) {
+// Get returns a copy of the task (without its result), and false if it is
+// absent or expired.
+func (ts *TaskStore) Get(id string) (Task, bool) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	delete(ts.store, key)
+	t, ok := ts.tasks[id]
+	if !ok || ts.expired(t, time.Now()) {
+		delete(ts.tasks, id)
+		return Task{}, false
+	}
+	c := *t
+	c.Result = nil
+	return c, true
 }
 
-// Pop atomically retrieves and deletes a key. Returns nil if absent.
-// This implements the single-consumption pattern used by /result/{task_id}.
-func (ts *TaskStore) Pop(key string) interface{} {
+// PopResult returns the result of a completed task and removes the task
+// (single consumption).
+func (ts *TaskStore) PopResult(id string) ([]byte, bool) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	entry, ok := ts.store[key]
-	if !ok {
-		return nil
+	t, ok := ts.tasks[id]
+	if !ok || t.Status != StatusCompleted || t.Result == nil {
+		return nil, false
 	}
-	delete(ts.store, key)
-	return entry.value
+	delete(ts.tasks, id)
+	return t.Result, true
 }
 
-// cleanupLoop runs every 60 seconds, purging entries whose TTL has expired.
+// CountProcessing returns the number of tasks not yet finished.
+func (ts *TaskStore) CountProcessing() int {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	n := 0
+	for _, t := range ts.tasks {
+		if t.Status == StatusProcessing {
+			n++
+		}
+	}
+	return n
+}
+
+func (ts *TaskStore) expired(t *Task, now time.Time) bool {
+	return now.Sub(t.Updated) > ts.ttl
+}
+
+// cleanupLoop runs every minute, purging expired tasks.
 func (ts *TaskStore) cleanupLoop() {
-	ticker := time.NewTicker(60 * time.Second)
+	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for range ticker.C {
 		now := time.Now()
 		ts.mu.Lock()
 		expired := 0
-		for k, v := range ts.store {
-			if now.After(v.expires) {
-				delete(ts.store, k)
+		for k, t := range ts.tasks {
+			if ts.expired(t, now) {
+				delete(ts.tasks, k)
 				expired++
 			}
 		}
 		ts.mu.Unlock()
 		if expired > 0 {
-			log.Printf("Task store cleanup: removed %d expired entries", expired)
+			log.Printf("Task store cleanup: removed %d expired tasks", expired)
 		}
 	}
 }

@@ -1,9 +1,31 @@
+// Colormaps accepted by the API (GET /colormaps); a preview image exists in
+// public/colormaps/<name>.png for each one (see utils/generate_colorbars.py).
+export const COLORMAPS: { value: string; label: string }[] = [
+    { value: 'heat', label: 'Heat' },
+    { value: 'jet', label: 'Jet' },
+    { value: 'turbo', label: 'Turbo' },
+    { value: 'viridis', label: 'Viridis' },
+    { value: 'magma', label: 'Magma' },
+    { value: 'plasma', label: 'Plasma' },
+    { value: 'inferno', label: 'Inferno' },
+    { value: 'hot', label: 'Hot' },
+    { value: 'parula', label: 'Parula' },
+    { value: 'gray', label: 'Gray' },
+    { value: 'hsv', label: 'HSV' },
+    { value: 'cubehelix', label: 'Cubehelix' },
+    { value: 'cividis', label: 'Cividis' },
+    { value: 'github', label: 'GitHub' },
+];
+
+export type SimulationState = 'idle' | 'running' | 'completed' | 'failed';
+
 export interface Site {
     params: SplatParams;
     taskId: string;
-    raster: any;
+    raster: any;          // parsed georaster (markRaw)
+    geotiff: Blob;        // raw GeoTIFF returned by the API, for download
     visible: boolean;
-    rasterLayer?: any;
+    rasterLayer?: any;    // GeoRasterLayer (markRaw)
 }
 export interface SplatParams {
     transmitter: {
@@ -38,8 +60,6 @@ export interface SplatParams {
     };
     display: {
         color_scale: string;
-        min_dbm: number;
-        max_dbm: number;
         overlay_transparency: number;
     };
 }

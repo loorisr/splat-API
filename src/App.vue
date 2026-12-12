@@ -65,10 +65,23 @@
                 <span class="button-text">{{ buttonText() }}</span>
               </button>
             </div>
+            <div v-if="store.simulationState === 'running'" class="mt-2">
+              <div class="progress" role="progressbar" :aria-valuenow="store.progress" aria-valuemin="0" aria-valuemax="100" style="height: 1.25rem">
+                <div class="progress-bar progress-bar-striped progress-bar-animated" :style="{ width: `${Math.max(store.progress, 5)}%` }">{{ store.progress }} %</div>
+              </div>
+              <small class="text-secondary">{{ progressText() }}</small>
+            </div>
+            <div v-if="store.errorMessage" class="alert alert-danger alert-dismissible mt-2 mb-0 py-2 small" role="alert">
+              {{ store.errorMessage }}
+              <button type="button" class="btn-close btn-sm" aria-label="Close" @click="store.errorMessage = ''"></button>
+            </div>
             <ul class="list-group mt-3">
               <li class="list-group-item d-flex justify-content-between align-items-center" v-for="(site, index) in store.$state.localSites" :key="site.taskId">
                 <span>{{ site.params.transmitter.name }}</span>
                 <div class="d-flex align-items-center gap-2">
+                  <button type="button" @click="store.downloadSite(index)" class="btn btn-sm btn-outline-secondary" title="Download GeoTIFF">
+                    GeoTIFF
+                  </button>
                   <button type="button" @click="store.toggleSiteVisibility(index)" class="btn btn-sm btn-outline-secondary">
                     {{ site.visible ? 'Hide' : 'Show' }}
                   </button>
@@ -88,7 +101,7 @@
 <script setup lang="ts">
 import "leaflet/dist/leaflet.css"
 import "bootstrap/dist/css/bootstrap.min.css"
-import "bootstrap/dist/js/bootstrap.bundle.min.js"
+import "bootstrap" // ESM build, shared with the components (registers the data API once)
 import Transmitter from "./components/Transmitter.vue"
 import Receiver from "./components/Receiver.vue"
 import Environment from "./components/Environment.vue"
@@ -106,6 +119,14 @@ const buttonText = () => {
   } else {
     return 'Run Simulation'
   }
+}
+const progressText = () => {
+  if (store.progress < 45) {
+    return 'Downloading terrain…'
+  } else if (store.progress < 90) {
+    return 'Queued or computing coverage…'
+  }
+  return 'Finishing…'
 }
 </script>
 

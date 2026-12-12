@@ -22,12 +22,12 @@
         <div class="row g-2 mt-2">
             <div class="col-6">
                 <label for="tx_power" class="form-label">Power (W)</label>
-                <input v-model="transmitter.tx_power" type="number" class="form-control form-control-sm" id="tx_power" required min="0.001" step="0.1" data-bs-toggle="tooltip" title="Transmitter power in watts (>0)." />
+                <input v-model="transmitter.tx_power" type="number" class="form-control form-control-sm" id="tx_power" required min="0.000001" step="any" data-bs-toggle="tooltip" title="Transmitter power in watts (> 0, i.e. -60 to 90 dBm)." />
                 <div class="invalid-feedback">Power must be a positive number.</div>
             </div>
             <div class="col-6">
                 <label for="frequency" class="form-label">Frequency (MHz)</label>
-                <input v-model="transmitter.tx_freq" type="number" class="form-control form-control-sm" id="tx_freq" required min="20" max="20000" step="0.1" data-bs-toggle="tooltip" title="Transmitter frequency in MHz (20 to 20,000)." />
+                <input v-model="transmitter.tx_freq" type="number" class="form-control form-control-sm" id="tx_freq" required min="20" max="30000" step="0.1" data-bs-toggle="tooltip" title="Transmitter frequency in MHz (20 to 30,000)." />
                 <div class="invalid-feedback">Frequency must be a positive number.</div>
             </div>
         </div>
@@ -38,7 +38,7 @@
                 <div class="invalid-feedback">Height must be a positive number.</div>
             </div>
             <div class="col-6">
-                <label for="tx_gain" class="form-label">Antenna Gain (dB)</label>
+                <label for="tx_gain" class="form-label">Antenna Gain (dBi)</label>
                 <input v-model="transmitter.tx_gain" type="number" class="form-control form-control-sm" id="tx_gain" required min="0" step="0.1" />
                 <div class="invalid-feedback">Gain must be a positive number.</div>
             </div>
@@ -53,11 +53,9 @@
 </template>
 
 <script setup lang="ts">
-    import L from 'leaflet';
     import * as bootstrap from 'bootstrap';
     import { useStore } from '../store.ts'
     import { onMounted } from 'vue';
-    import { redPinMarker } from '../layers.ts';
     const store = useStore();
     const transmitter = store.splatParams.transmitter;
 
@@ -77,16 +75,9 @@
         store.map!.once("click", function (e: any) {
             let { lat, lng } = e.latlng; // Get clicked location coordinates
             lng = ((((lng + 180) % 360) + 360) % 360) - 180;
-
-            store.setTxCoords(Number(lat.toFixed(6)), Number(lng.toFixed(6))); // Update the store
-
-            // Remove the existing marker if it exists
-            if (store.currentMarker) {
-                store.map!.removeLayer(store.currentMarker as L.Marker);
-            }
-            // Add a new marker at the clicked location
-            store.currentMarker = L.marker([lat, lng], { icon: redPinMarker }).addTo(store.map as L.Map)
-            popover.hide(); // Hide the popover
+            // The store moves the marker when the coordinates change.
+            store.setTxCoords(Number(lat.toFixed(6)), Number(lng.toFixed(6)));
+            popover.hide();
         });
     };
     onMounted(() => {
