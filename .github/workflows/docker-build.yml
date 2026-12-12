@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+  pull_request:
   workflow_dispatch:
 
 env:
@@ -11,17 +12,60 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: backend/go.mod
+
+      - name: Go vet and tests
+        working-directory: backend
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 11
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Type-check and build the UI
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
   build-and-push:
+    needs: test
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    strategy:
+      matrix:
+        include:
+          # Portable image: runs on any x86-64 CPU (SSE4.2).
+          - arch: x86-64-v2
+            suffix: ""
+          # Tuned for Intel N100 (AVX2/FMA): crashes with SIGILL on CPUs without AVX2.
+          - arch: alderlake
+            suffix: "-n100"
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      # Log in to the GitHub Container Registry
       - name: Log in to the Container registry
         uses: docker/login-action@v4
         with:
@@ -29,23 +73,24 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Extract metadata (tags, labels) for Docker
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            suffix=${{ matrix.suffix }},onlatest=true
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
-            latest
+            type=raw,value=latest
 
-      # Build and push the Docker image
       - name: Build and push Docker image
         uses: docker/build-push-action@v7
         with:
           context: .
           push: true
-          # Use 'steps' instead of 'id' to access step outputs
+          build-args: |
+            SIGNALSERVER_ARCH=${{ matrix.arch }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

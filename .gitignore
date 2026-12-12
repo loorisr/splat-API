@@ -31,3 +31,6 @@ npm-debug.log*
 pnpm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+
+# Front-end build (made by `pnpm build` or the Dockerfile)
+app/ui/

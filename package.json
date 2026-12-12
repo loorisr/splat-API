@@ -5,21 +5,18 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vue-tsc -b && vite build && cp -r public/* app/ui",
+    "build": "vue-tsc -b && vite build",
     "preview": "vite preview"
   },
   "dependencies": {
-    "@vue/devtools-api": "^8.2.1",
     "bootstrap": "^5.3.9",
     "georaster": "^1.6.0",
     "georaster-layer-for-leaflet": "4.1.2",
     "leaflet": "^1.9.4",
     "leaflet-easyprint": "^2.1.9",
-    "leaflet.locatecontrol": "^0.91.0",
     "pinia": "^4.1.0",
     "randanimal": "^1.0.4",
-    "vue": "^3.5.47",
-    "vue3-popper": "^1.5.0"
+    "vue": "^3.5.47"
   },
   "devDependencies": {
     "@types/bootstrap": "^5.2.11",

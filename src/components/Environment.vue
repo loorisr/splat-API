@@ -28,7 +28,7 @@
                 <div class="invalid-feedback">Height must be >= 0 (default: 1.0).</div>
             </div>
             <div class="col-6">
-                <label for="ground_dielectric" class="form-label">Ground Dielectric (V/m)</label>
+                <label for="ground_dielectric" class="form-label">Ground Relative Permittivity</label>
                 <input v-model="environment.ground_dielectric" type="number" class="form-control form-control-sm" id="ground_dielectric" required min="1" step="0.1" />
                 <div class="invalid-feedback">Dielectric constant must be >= 1 (default: 15.0).</div>
             </div>

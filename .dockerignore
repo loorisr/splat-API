@@ -1,2 +1,19 @@
-Dockerfile
+# Only backend/, src/, public/ and the front-end config files are needed.
+.git/
+.github/
 .dockerignore
+Dockerfile
+docker-compose.yml
+node_modules/
+app/
+archive/
+utils/
+DEM/
+DEM_cache/
+antenna/
+*.md
+.venv/
+**/__pycache__/
+.vscode/
+.idea/
+*.log

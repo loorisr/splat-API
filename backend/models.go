@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -38,131 +40,94 @@ var ClimateMap = map[string]int{
 
 // CoveragePredictionRequest is the input payload for POST /predict.
 //
-// It mirrors the Python Pydantic model exactly, including all field names, types,
-// default values, and validation constraints. Pointer fields (e.g. GroundDielectric)
-// distinguish between "omitted" (nil) and "explicitly set to zero".
+// It mirrors the Python Pydantic model (field names, defaults, constraints).
+// Defaults are filled in before decoding (see UnmarshalJSON), so a field
+// explicitly set to 0 by the client keeps the value 0.
 type CoveragePredictionRequest struct {
 	// Transmitter parameters.
 	Lat          float64 `json:"lat"`           // [-90, 90]  — transmitter latitude (degrees)
 	Lon          float64 `json:"lon"`           // [-180, 180] — transmitter longitude (degrees)
 	TxHeight     float64 `json:"tx_height"`     // >= 1  — TX height above ground (m), default 1
-	TxPower      float64 `json:"tx_power"`      // > 0   — TX power (dBm)
-	TxGain       float64 `json:"tx_gain"`       // >= 0  — TX antenna gain (dB), default 1
+	TxPower      float64 `json:"tx_power"`      // [-60, 90] — TX power (dBm)
+	TxGain       float64 `json:"tx_gain"`       // >= 0  — TX antenna gain (dBi), default 1
 	FrequencyMHz float64 `json:"frequency_mhz"` // [20, 30000] — operating frequency (MHz), default 905
 
 	// Receiver parameters.
 	RxHeight        float64 `json:"rx_height"`        // >= 1 — RX height above ground (m), default 1
-	RxGain          float64 `json:"rx_gain"`          // >= 0 — RX antenna gain (dB), default 1
+	RxGain          float64 `json:"rx_gain"`          // >= 0 — RX antenna gain (dBi), default 1
 	SignalThreshold float64 `json:"signal_threshold"` // <= 0 — signal cutoff (dBm), default -100
 	ClutterHeight   float64 `json:"clutter_height"`   // >= 0 — ground clutter height (m), default 0
 
 	// Environmental parameters.
-	GroundDielectric   *float64 `json:"ground_dielectric"`   // >= 1 — ground dielectric constant, default 15.0
-	GroundConductivity *float64 `json:"ground_conductivity"` // >= 0 — ground conductivity (S/m), default 0.005
+	GroundDielectric   float64 `json:"ground_dielectric"`   // >= 1 — ground dielectric constant, default 15.0
+	GroundConductivity float64 `json:"ground_conductivity"` // >= 0 — ground conductivity (S/m), default 0.005
 
 	// Model settings.
-	Radius            float64  `json:"radius"`             // >= 1   — max range (m), capped at 100 km, default 1000
-	SystemLoss        *float64 `json:"system_loss"`        // >= 0   — system loss (dB), default 0.0
-	RadioClimate      string   `json:"radio_climate"`      //        — one of RadioClimates, default "continental_temperate"
-	Polarization      string   `json:"polarization"`       //        — "horizontal" or "vertical", default "vertical"
-	SituationFraction float64  `json:"situation_fraction"` // [1, 100] — location validity %, default 50
-	TimeFraction      float64  `json:"time_fraction"`      // [1, 100] — time validity %, default 90
+	Radius            float64 `json:"radius"`             // >= 1   — max range (m), capped at MAX_RADIUS_KM, default 1000
+	SystemLoss        float64 `json:"system_loss"`        // >= 0   — system loss (dB), default 0.0
+	RadioClimate      string  `json:"radio_climate"`      //        — one of RadioClimates, default "continental_temperate"
+	Polarization      string  `json:"polarization"`       //        — "horizontal" or "vertical", default "vertical"
+	SituationFraction float64 `json:"situation_fraction"` // [1, 100] — location validity %, default 50
+	TimeFraction      float64 `json:"time_fraction"`      // [1, 100] — time validity %, default 90
 
 	// Output settings.
-	Colormap string  `json:"colormap"` // one of AvailableColormaps, default "heat"
-	MinDbm   float64 `json:"min_dbm"`  // colormap minimum dBm, default -130
-	MaxDbm   float64 `json:"max_dbm"`  // colormap maximum dBm, default 0
+	Colormap string `json:"colormap"` // one of AvailableColormaps, default "heat"
+	// MinDbm / MaxDbm are accepted for compatibility with Meshtastic Site Planner
+	// but ignored: signalserver always scales colours over [signal_threshold, 0 dBm].
+	MinDbm float64 `json:"min_dbm"`
+	MaxDbm float64 `json:"max_dbm"`
 
 	// Terrain options.
 	HighResolution         bool `json:"high_resolution"`             // use 30 m DEM tiles instead of 90 m, default false
 	DeltaHPoints           int  `json:"delta_h_points"`              // >= 0 — ITM delta-H interpolation points, default 0
-	FastDeltaHEveryNPoints *int `json:"fast_delta_h_every_n_points"` // >= 0 — ITM fast delta-H interval (0 disables), default 50
+	FastDeltaHEveryNPoints int  `json:"fast_delta_h_every_n_points"` // >= 0 — ITM fast delta-H interval (0 disables), default 50
 
 	// Propagation model.
 	PropagationModel int `json:"propagation_model"` // [1, 13] — model code, default 1 (ITM)
 
 	// Antenna pattern (optional).
-	AntennaPattern  *string `json:"antenna_pattern"`  // antenna file basename (no .az/.el), omit for isotropic
+	AntennaPattern  string  `json:"antenna_pattern"`  // antenna file basename in ANTENNA_DIR (no .az/.el), empty for isotropic
 	AntennaRotation float64 `json:"antenna_rotation"` // [0, 360) — antenna rotation (degrees), default 0
 }
 
-// UnmarshalJSON implements json.Unmarshaler so that default values are applied
-// after the JSON is decoded into the struct.
+// defaultRequest returns a request filled with the documented defaults,
+// matching the Pydantic Field(default=...) values from the Python model.
+func defaultRequest() CoveragePredictionRequest {
+	return CoveragePredictionRequest{
+		TxHeight:               1,
+		TxGain:                 1,
+		FrequencyMHz:           905,
+		RxHeight:               1,
+		RxGain:                 1,
+		SignalThreshold:        -100,
+		GroundDielectric:       15,
+		GroundConductivity:     0.005,
+		Radius:                 1000,
+		RadioClimate:           "continental_temperate",
+		Polarization:           "vertical",
+		SituationFraction:      50,
+		TimeFraction:           90,
+		Colormap:               "heat",
+		MinDbm:                 -130,
+		PropagationModel:       1,
+		FastDeltaHEveryNPoints: 50,
+	}
+}
+
+// UnmarshalJSON starts from the defaults and lets the JSON overwrite only the
+// fields it contains. A JSON null leaves the default in place.
 func (r *CoveragePredictionRequest) UnmarshalJSON(data []byte) error {
 	type alias CoveragePredictionRequest
-	aux := &struct {
-		*alias
-	}{
-		alias: (*alias)(r),
-	}
-
-	if err := json.Unmarshal(data, aux); err != nil {
+	a := alias(defaultRequest())
+	if err := json.Unmarshal(data, &a); err != nil {
 		return err
 	}
-
-	r.applyDefaults()
+	*r = CoveragePredictionRequest(a)
 	return nil
 }
 
-// applyDefaults fills in zero/missing fields with their documented defaults,
-// matching the Pydantic Field(default=...) values from the Python model.
-func (r *CoveragePredictionRequest) applyDefaults() {
-	if r.TxHeight == 0 {
-		r.TxHeight = 1
-	}
-	if r.TxGain == 0 {
-		r.TxGain = 1
-	}
-	if r.FrequencyMHz == 0 {
-		r.FrequencyMHz = 905.0
-	}
-	if r.RxHeight == 0 {
-		r.RxHeight = 1
-	}
-	if r.RxGain == 0 {
-		r.RxGain = 1
-	}
-	if r.SignalThreshold == 0 {
-		r.SignalThreshold = -100
-	}
-	if r.Radius == 0 {
-		r.Radius = 1000.0
-	}
-	if r.GroundDielectric == nil {
-		v := 15.0
-		r.GroundDielectric = &v
-	}
-	if r.GroundConductivity == nil {
-		v := 0.005
-		r.GroundConductivity = &v
-	}
-	if r.SystemLoss == nil {
-		v := 0.0
-		r.SystemLoss = &v
-	}
-	if r.RadioClimate == "" {
-		r.RadioClimate = "continental_temperate"
-	}
-	if r.Polarization == "" {
-		r.Polarization = "vertical"
-	}
-	if r.SituationFraction == 0 {
-		r.SituationFraction = 50
-	}
-	if r.TimeFraction == 0 {
-		r.TimeFraction = 90
-	}
-	if r.Colormap == "" {
-		r.Colormap = "heat"
-	}
-	if r.PropagationModel == 0 {
-		r.PropagationModel = 1
-	}
-	if r.FastDeltaHEveryNPoints == nil {
-		v := 50
-		r.FastDeltaHEveryNPoints = &v
-	}
-}
+// antennaNameRe restricts antenna pattern names to a plain file basename.
+var antennaNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
 // ValidationError describes a single field-level validation failure.
 type ValidationError struct {
@@ -201,8 +166,8 @@ func (r *CoveragePredictionRequest) Validate() error {
 	if r.TxHeight < 1 {
 		errs = append(errs, ValidationError{"tx_height", "must be >= 1"})
 	}
-	if r.TxPower <= 0 {
-		errs = append(errs, ValidationError{"tx_power", "must be > 0"})
+	if r.TxPower < -60 || r.TxPower > 90 {
+		errs = append(errs, ValidationError{"tx_power", "must be between -60 and 90 dBm"})
 	}
 	if r.TxGain < 0 {
 		errs = append(errs, ValidationError{"tx_gain", "must be >= 0"})
@@ -226,10 +191,10 @@ func (r *CoveragePredictionRequest) Validate() error {
 	}
 
 	// Environmental.
-	if r.GroundDielectric != nil && *r.GroundDielectric < 1 {
+	if r.GroundDielectric < 1 {
 		errs = append(errs, ValidationError{"ground_dielectric", "must be >= 1"})
 	}
-	if r.GroundConductivity != nil && *r.GroundConductivity < 0 {
+	if r.GroundConductivity < 0 {
 		errs = append(errs, ValidationError{"ground_conductivity", "must be >= 0"})
 	}
 
@@ -237,7 +202,7 @@ func (r *CoveragePredictionRequest) Validate() error {
 	if r.Radius < 1 {
 		errs = append(errs, ValidationError{"radius", "must be >= 1"})
 	}
-	if r.SystemLoss != nil && *r.SystemLoss < 0 {
+	if r.SystemLoss < 0 {
 		errs = append(errs, ValidationError{"system_loss", "must be >= 0"})
 	}
 	if !slices.Contains(RadioClimates, r.RadioClimate) {
@@ -262,7 +227,7 @@ func (r *CoveragePredictionRequest) Validate() error {
 	if r.DeltaHPoints < 0 {
 		errs = append(errs, ValidationError{"delta_h_points", "must be >= 0"})
 	}
-	if r.FastDeltaHEveryNPoints != nil && *r.FastDeltaHEveryNPoints < 0 {
+	if r.FastDeltaHEveryNPoints < 0 {
 		errs = append(errs, ValidationError{"fast_delta_h_every_n_points", "must be >= 0"})
 	}
 	if r.PropagationModel < 1 || r.PropagationModel > 13 {
@@ -272,6 +237,10 @@ func (r *CoveragePredictionRequest) Validate() error {
 	// Antenna.
 	if r.AntennaRotation < 0 || r.AntennaRotation >= 360 {
 		errs = append(errs, ValidationError{"antenna_rotation", "must be between 0 and 360"})
+	}
+	if r.AntennaPattern != "" && (!antennaNameRe.MatchString(r.AntennaPattern) ||
+		filepath.Base(r.AntennaPattern) != r.AntennaPattern || strings.HasPrefix(r.AntennaPattern, ".")) {
+		errs = append(errs, ValidationError{"antenna_pattern", "must be a plain file name (letters, digits, '.', '_', '-')"})
 	}
 
 	if len(errs) > 0 {
