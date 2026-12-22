@@ -7,9 +7,9 @@ WORKDIR /build
 COPY backend/ .
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /build/server .
 
-FROM node:24-alpine3.25 AS ui
+FROM node:26-alpine3.25 AS ui
 WORKDIR /build
-RUN npm install -g pnpm@11
+RUN npm install -g pnpm@12
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY index.html vite.config.ts tsconfig.json tsconfig.app.json tsconfig.node.json ./
